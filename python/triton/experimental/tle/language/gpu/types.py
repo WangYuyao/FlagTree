@@ -1035,7 +1035,20 @@ class barrier_type(tl.block_type):
         self.static_index = static_index
         self.named_base_id = named_base_id
         self.allocation_key = allocation_key
-        super().__init__(tl.int64, self.shape)
+        # super().__init__(tl.int64, self.shape)
+        self.element_ty = tl.int64
+        if not self.shape:
+            raise TypeError('0d block_type is forbidden')
+                
+        self.numel = 1
+        for i, d in enumerate(shape):
+            if not isinstance(d, int):
+                raise TypeError(f"Shape element {i} must have type `constexpr[int]`, got `constexpr[{type(d)}]")        
+            self.numel *= d
+            if self.numel > 1048576:
+                raise ValueError(f"numel ({self.numel}) exceeds triton maximum tensor numel ({1048576})")
+                    
+        self.name = f'<{self.shape}, {self.element_ty}>'
 
     def _unflatten_ir(self, handles: List[ir.value], cursor: int) -> Tuple[barrier, int]:
         value = barrier(
