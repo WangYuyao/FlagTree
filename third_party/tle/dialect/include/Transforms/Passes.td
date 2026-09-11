@@ -323,6 +323,24 @@ def TritonTleLowerWGMMA
                            "mlir::triton::tle::TleDialect"];
 }
 
+def TritonTleFuseExtractTileStore
+    : Pass<"triton-tle-fuse-extract-tile-store", "mlir::ModuleOp"> {
+  let summary =
+      "fuse MMA layout conversion, extract_tile, and shared local_store";
+
+  let description = [{
+    Rewrites a single-use `MMA -> convert_layout -> extract_tile ->
+    local_store` chain into `tle.extract_tile_store`.  The destination-style
+    operation lets LLVM lowering map source register ownership directly to the
+    destination shared layout and prevents shared-memory allocation for the
+    intermediate layout conversion.
+  }];
+
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect",
+                           "mlir::triton::tle::TleDialect"];
+}
+
 def TritonTleLowerTmaCopy
     : Pass</*cli-arg*/ "triton-tle-lower-tma-copy", /*Op*/ "mlir::ModuleOp"> {
 
