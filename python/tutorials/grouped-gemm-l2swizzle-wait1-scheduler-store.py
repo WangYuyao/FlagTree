@@ -15,7 +15,24 @@ import triton.language as tl
 import triton.experimental.tle.language as tle
 from triton.tools.tensor_descriptor import TensorDescriptor
 
+# Import CUTLASS grouped GEMM
+sys.path.insert(0, '/data/yywang/docker_home_for_this_container/cutlass_triton_grouped_gemm')
+from grouped_gemm import GroupedGemm, column_major_empty
+
 DEVICE = triton.runtime.driver.active.get_active_torch_device()
+
+# L2 cache size for H100 is ~50MB, allocate larger buffer to flush it
+_l2_cache_flush_buffer = None
+
+def flush_l2_cache():
+    """Flush L2 cache by reading a large buffer."""
+    global _l2_cache_flush_buffer
+    if _l2_cache_flush_buffer is None:
+        # Allocate 100MB buffer (2x L2 size to ensure full flush)
+        _l2_cache_flush_buffer = torch.empty(100 * 1024 * 1024 // 4, dtype=torch.float32, device=DEVICE)
+    # Force memory read to flush L2
+    _ = _l2_cache_flush_buffer.sum()
+    torch.cuda.synchronize()
 
 
 def is_cuda():
@@ -598,6 +615,65 @@ def grouped_matmul_tma_kernel(
 # =====================================================================
 # Host launch + timeline visualization
 # =====================================================================
+def group_gemm_cutlass_fn(group_A, group_B):
+    """CUTLASS grouped GEMM implementation."""
+    assert len(group_A) == len(group_B)
+    group_size = len(group_A)
+
+    # Convert to column-major format for CUTLASS
+    group_A_col = []
+    group_B_col = []
+    group_C_col = []
+    group_D_col = []
+
+    for i in range(group_size):
+        A, B = group_A[i], group_B[i]
+        M, K = A.shape
+        N, K_b = B.shape
+        assert K == K_b, f"K mismatch at group {i}: {K} vs {K_b}"
+
+        # CUTLASS expects:
+        #   A[M,K] with stride (K,1) - row major
+        #   B[K,N] with stride (1,K) - column major
+        #   C[M,N] with stride (1,M) - column major (input for beta*C)
+        #   D[M,N] with stride (1,M) - column major (output)
+        # Our input: A[M,K] row-major, B[N,K] row-major
+
+        A_cutlass = A.contiguous()  # [M,K] stride (K,1) ✓
+
+        # For B: we have B[N,K] row-major, need B[K,N] column-major
+        B_cutlass = column_major_empty((K, N), device=A.device, dtype=torch.float16)
+        B_cutlass.copy_(B.T)  # B.T is [K,N] row-major, copy to column-major storage
+
+        # C is used for beta*C term, with beta=0 we can use dummy
+        C_cutlass = column_major_empty((M, N), device=A.device, dtype=torch.float16)
+
+        # D is the actual output
+        D_cutlass = column_major_empty((M, N), device=A.device, dtype=torch.float16)
+
+        group_A_col.append(A_cutlass)
+        group_B_col.append(B_cutlass)
+        group_C_col.append(C_cutlass)
+        group_D_col.append(D_cutlass)
+
+    # Run CUTLASS grouped GEMM: D = alpha*A@B + beta*C
+    with GroupedGemm(group_A_col, group_B_col, group_C_col, group_D_col,
+                     alpha=1.0, beta=0.0) as gemm:
+        gemm.run()
+
+    # Convert output back to row-major
+    group_C = []
+    for D_col in group_D_col:
+        # D_col is [M,N] column-major with stride (1,M)
+        # Convert to row-major [M,N] with stride (N,1)
+        M, N = D_col.shape
+        C_row = torch.empty(M, N, device=D_col.device, dtype=D_col.dtype)
+        C_row.copy_(D_col)
+        group_C.append(C_row)
+
+    return group_C
+
+
 def group_gemm_tma_wgmma_fn(group_A, group_B):
     assert supports_tma()
     assert len(group_A) == len(group_B)
@@ -781,19 +857,33 @@ if __name__ == "__main__":
     # Original kernel4 test
     # =====================================================================
     # warmup (trigger autotune)
-    print("\n[Warmup] Running kernel4...")
+    print("\n[Warmup] Running Triton TMA+WGMMA kernel...")
     _ = group_gemm_tma_wgmma_fn(group_A, group_B_T)
+
+    print("\n[Warmup] Running CUTLASS kernel...")
+    _ = group_gemm_cutlass_fn(group_A, group_B_T)
 
     # correctness check
     print("\n[Check] Verifying correctness...")
     tri_out = group_gemm_tma_wgmma_fn(group_A, group_B_T)
+    cutlass_out = group_gemm_cutlass_fn(group_A, group_B_T)
+
     for i in range(len(group_m)):
         ref = torch.matmul(group_A[i], group_B_T[i].T)
+
+        # Check Triton
         if torch.allclose(ref, tri_out[i], atol=1e-2, rtol=1e-2):
-            print(f"  Problem {i}: PASS")
+            print(f"  Problem {i} (Triton): PASS")
         else:
             max_diff = (ref - tri_out[i]).abs().max().item()
-            print(f"  Problem {i}: FAIL (max_diff={max_diff:.6f})")
+            print(f"  Problem {i} (Triton): FAIL (max_diff={max_diff:.6f})")
+
+        # Check CUTLASS
+        if torch.allclose(ref, cutlass_out[i], atol=1e-2, rtol=1e-2):
+            print(f"  Problem {i} (CUTLASS): PASS")
+        else:
+            max_diff = (ref - cutlass_out[i]).abs().max().item()
+            print(f"  Problem {i} (CUTLASS): FAIL (max_diff={max_diff:.6f})")
 
     # =====================================================================
     # Benchmarking
@@ -817,6 +907,7 @@ if __name__ == "__main__":
         return a_desc, b_desc, c_desc
 
     def triton_tma_perf_fn(a_desc, b_desc, c_desc, m_prefix, group_size, N, K, dtype):
+        flush_l2_cache()  # Flush L2 before each Triton kernel call
         grid = lambda META: (META['NUM_SM'],)
         grouped_matmul_tma_kernel[grid](
             a_desc, b_desc, c_desc,
@@ -844,6 +935,7 @@ if __name__ == "__main__":
         return a_desc, b_desc, c_desc
 
     def triton_tma_wgmma_perf_fn(a_desc, b_desc, c_desc, m_prefix, group_size, N, K, dtype):
+        flush_l2_cache()  # Flush L2 before each Triton kernel call
         grid = lambda META: (META['NUM_SM'],)
         grouped_matmul_tma_wgmma_hostDesc_kernel[grid](
             a_desc, b_desc, c_desc,
@@ -856,17 +948,48 @@ if __name__ == "__main__":
 
 
     def torch_perf_fn(group_A, group_B):
+        flush_l2_cache()  # Flush L2 before cuBLAS
         for a, b in zip(group_A, group_B):
             torch.matmul(a, b)
+
+    def prepare_cutlass_data(group_A, group_B):
+        """Prepare CUTLASS-format data once, reuse in benchmark loop."""
+        device = group_A[0].device
+        group_A_col = []
+        group_B_col = []
+        group_C_col = []
+        group_D_col = []
+
+        for A, B in zip(group_A, group_B):
+            M, K = A.shape
+            N, K_b = B.shape
+
+            A_cutlass = A.contiguous()
+            B_cutlass = column_major_empty((K, N), device=device, dtype=torch.float16)
+            B_cutlass.copy_(B.T)
+            C_cutlass = column_major_empty((M, N), device=device, dtype=torch.float16)
+            D_cutlass = column_major_empty((M, N), device=device, dtype=torch.float16)
+
+            group_A_col.append(A_cutlass)
+            group_B_col.append(B_cutlass)
+            group_C_col.append(C_cutlass)
+            group_D_col.append(D_cutlass)
+
+        return group_A_col, group_B_col, group_C_col, group_D_col
+
+    def cutlass_perf_fn(gemm_plan):
+        """Run pre-created CUTLASS plan."""
+        flush_l2_cache()  # Flush L2 before CUTLASS
+        gemm_plan.run()
 
     @triton.testing.perf_report(
         triton.testing.Benchmark(
             x_names=['N'],
             x_vals=[2**i for i in range(7, 14)],
             line_arg='provider',
-            line_vals=['cublas', 'triton-tma', 'triton-tma-wgmma'],
-            line_names=["cuBLAS", "Triton TMA", "Triton TMA+WGMMA"],
-            styles=[('green', '-'), ('red', '-'), ('purple', '-')],
+            line_vals=['cublas', 'cutlass', 'triton-tma', 'triton-tma-wgmma'],
+            line_names=["cuBLAS", "CUTLASS", "Triton TMA", "Triton TMA+WGMMA"],
+            styles=[('green', '-'), ('orange', '-'), ('red', '-'), ('purple', '-')],
             ylabel="runtime(ms)",
             plot_name="group-gemm-tma-wgmma-performance",
             args={},
@@ -909,6 +1032,14 @@ if __name__ == "__main__":
         if provider == 'cublas':
             ms, min_ms, max_ms = triton.testing.do_bench(
                 lambda: torch_perf_fn(group_A, group_B_T), quantiles=quantiles)
+        if provider == 'cutlass':
+            # Prepare CUTLASS data once, outside benchmark loop
+            group_A_col, group_B_col, group_C_col, group_D_col = prepare_cutlass_data(group_A, group_B_T)
+            gemm_plan = GroupedGemm(group_A_col, group_B_col, group_C_col, group_D_col,
+                                    alpha=1.0, beta=0.0)
+            ms, min_ms, max_ms = triton.testing.do_bench(
+                lambda: cutlass_perf_fn(gemm_plan), quantiles=quantiles)
+            gemm_plan.close()
         if provider == 'triton-tma':
             a_desc, b_desc, c_desc = make_tma_descs(
                 block_A, block_B, block_C, group_size * N, group_size * N, N, N)
@@ -928,9 +1059,9 @@ if __name__ == "__main__":
             x_names=['M'],
             x_vals=[2**i for i in range(7, 14)],
             line_arg='provider',
-            line_vals=['cublas', 'triton-tma', 'triton-tma-wgmma'],
-            line_names=["cuBLAS", "Triton TMA", "Triton TMA+WGMMA"],
-            styles=[('green', '-'), ('red', '-'), ('purple', '-')],
+            line_vals=['cublas', 'cutlass', 'triton-tma', 'triton-tma-wgmma'],
+            line_names=["cuBLAS", "CUTLASS", "Triton TMA", "Triton TMA+WGMMA"],
+            styles=[('green', '-'), ('orange', '-'), ('red', '-'), ('purple', '-')],
             ylabel="runtime(ms)",
             plot_name="group-gemm-tma-wgmma-performance-m-8192-k-8192",
             args={},
@@ -980,6 +1111,14 @@ if __name__ == "__main__":
         if provider == 'cublas':
             ms, min_ms, max_ms = triton.testing.do_bench(
                 lambda: torch_perf_fn(group_A, group_B_T), quantiles=quantiles)
+        if provider == 'cutlass':
+            # Prepare CUTLASS data once, outside benchmark loop
+            group_A_col, group_B_col, group_C_col, group_D_col = prepare_cutlass_data(group_A, group_B_T)
+            gemm_plan = GroupedGemm(group_A_col, group_B_col, group_C_col, group_D_col,
+                                    alpha=1.0, beta=0.0)
+            ms, min_ms, max_ms = triton.testing.do_bench(
+                lambda: cutlass_perf_fn(gemm_plan), quantiles=quantiles)
+            gemm_plan.close()
         if provider == 'triton-tma':
             a_desc, b_desc, c_desc = make_tma_descs(
                 block_A, block_B, block_C, group_size * M, group_size * N, N, K)
@@ -1017,9 +1156,9 @@ if __name__ == "__main__":
             x_names=['m0', 'm1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7'],
             x_vals=unbalanced_m_vals,
             line_arg='provider',
-            line_vals=['cublas', 'triton-tma', 'triton-tma-wgmma'],
-            line_names=["cuBLAS", "Triton TMA", "Triton TMA+WGMMA"],
-            styles=[('green', '-'), ('red', '-'), ('purple', '-')],
+            line_vals=['cublas', 'cutlass', 'triton-tma', 'triton-tma-wgmma'],
+            line_names=["cuBLAS", "CUTLASS", "Triton TMA", "Triton TMA+WGMMA"],
+            styles=[('green', '-'), ('orange', '-'), ('red', '-'), ('purple', '-')],
             ylabel="runtime(ms)",
             plot_name="group-gemm-unbalanced-m-8192-k-8192",
             args={},
@@ -1085,6 +1224,14 @@ if __name__ == "__main__":
         if provider == 'cublas':
             ms, min_ms, max_ms = triton.testing.do_bench(
                 lambda: torch_perf_fn(group_A, group_B_T), quantiles=quantiles)
+        if provider == 'cutlass':
+            # Prepare CUTLASS data once, outside benchmark loop
+            group_A_col, group_B_col, group_C_col, group_D_col = prepare_cutlass_data(group_A, group_B_T)
+            gemm_plan = GroupedGemm(group_A_col, group_B_col, group_C_col, group_D_col,
+                                    alpha=1.0, beta=0.0)
+            ms, min_ms, max_ms = triton.testing.do_bench(
+                lambda: cutlass_perf_fn(gemm_plan), quantiles=quantiles)
+            gemm_plan.close()
         if provider == 'triton-tma':
             a_desc, b_desc, c_desc = make_tma_descs(
                 block_A, block_B, block_C, total_M, total_N, N, K)
