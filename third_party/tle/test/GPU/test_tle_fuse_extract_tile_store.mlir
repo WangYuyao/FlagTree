@@ -73,6 +73,57 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // f32 cannot use the current 16-bit stmatrix path, so retain the original
+  // chain even though it otherwise satisfies the structural fusion match.
+  // CHECK-LABEL: tt.func @keep_unsupported_element
+  // CHECK: ttg.convert_layout
+  // CHECK: tle.extract_tile
+  // CHECK: ttg.local_store
+  // CHECK-NOT: tle.extract_tile_store
+  tt.func @keep_unsupported_element(
+      %mma_value: tensor<64x256xf32, #mma>,
+      %dst: !ttg.memdesc<64x32xf32, #shared, #smem, mutable>) {
+    %index = arith.constant 0 : i32
+    %blocked_value = ttg.convert_layout %mma_value : tensor<64x256xf32, #mma> -> tensor<64x256xf32, #blocked>
+    %tile = tle.extract_tile %blocked_value[%index] {tile_shape = array<i64: 64, 32>} : tensor<64x256xf32, #blocked>, i32 -> tensor<64x32xf32, #blocked>
+    ttg.local_store %tile, %dst : tensor<64x32xf32, #blocked> -> !ttg.memdesc<64x32xf32, #shared, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 64, 16]}>
+#shared = #ttg.swizzled_shared<{vec = 4, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:80", "ttg.threads-per-warp" = 32 : i32} {
+  // The target has no stmatrix support, so the fusion pass is a no-op.
+  // CHECK-LABEL: tt.func @keep_unsupported_target
+  // CHECK: ttg.convert_layout
+  // CHECK: tle.extract_tile
+  // CHECK: ttg.local_store
+  // CHECK-NOT: tle.extract_tile_store
+  tt.func @keep_unsupported_target(
+      %mma_value: tensor<64x256xf16, #mma>,
+      %dst: !ttg.memdesc<64x32xf16, #shared, #smem, mutable>) {
+    %index = arith.constant 0 : i32
+    %blocked_value = ttg.convert_layout %mma_value : tensor<64x256xf16, #mma> -> tensor<64x256xf16, #blocked>
+    %tile = tle.extract_tile %blocked_value[%index] {tile_shape = array<i64: 64, 32>} : tensor<64x256xf16, #blocked>, i32 -> tensor<64x32xf16, #blocked>
+    ttg.local_store %tile, %dst : tensor<64x32xf16, #blocked> -> !ttg.memdesc<64x32xf16, #shared, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 64, 16]}>
+#shared = #ttg.swizzled_shared<{vec = 4, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   // A full-tensor conversion with another user is deliberately left alone:
   // deleting it would not remove its shared-memory relay.
   // CHECK-LABEL: tt.func @keep_multi_use_conversion
@@ -102,8 +153,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: tt.func @keep_dynamic_loop
+  // CHECK: ttg.convert_layout
   // CHECK: scf.for
-  // CHECK: tle.extract_tile_store
+  // CHECK: tle.extract_tile
+  // CHECK: ttg.local_store
+  // CHECK-NOT: tle.extract_tile_store
   tt.func @keep_dynamic_loop(
       %limit: i32, %mma_value: tensor<64x256xf16, #mma>,
       %dst: !ttg.memdesc<64x32xf16, #shared, #smem, mutable>) {

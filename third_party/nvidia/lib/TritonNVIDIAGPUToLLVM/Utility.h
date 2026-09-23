@@ -48,13 +48,6 @@ Value createElectPredicateWarp0(Location loc, RewriterBase &rewriter);
 // Create bar.warp.sync
 void createSyncWarp(Location loc, OpBuilder &builder);
 
-// Check the actual register/lane/warp to shared-offset mapping without
-// creating IR.  The block dimension must already have been removed.
-LogicalResult
-matchStMatrixStoreLayout(LinearLayout cvt, bool transpose, int bitwidth,
-                         uint64_t maskSpanAffineOffset,
-                         const mlir::triton::NVIDIA::TargetInfo &targetInfo);
-
 // Lower ldmatrix and stmatrix
 LogicalResult lowerLdStMatrix(
     Location loc, LinearLayout cvt, bool transpose,

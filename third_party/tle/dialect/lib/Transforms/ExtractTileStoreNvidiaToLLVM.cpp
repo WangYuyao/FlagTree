@@ -26,7 +26,6 @@
  * IN THE SOFTWARE.
  */
 
-
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "tle/dialect/include/IR/Dialect.h"
@@ -39,9 +38,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "../../../../nvidia/lib/TritonNVIDIAGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "../../../../nvidia/lib/TritonNVIDIAGPUToLLVM/Utility.h"
-#include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
-#include "mlir/IR/Matchers.h"
+#include "ExtractTileStoreStMatrix.h"
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -293,236 +290,7 @@ using namespace mlir;
 using namespace mlir::triton;
 namespace ttg = mlir::triton::gpu;
 using mlir::triton::tle::ExtractTileStoreOp;
-
-// Deliberately conservative. In particular, a generic function argument is
-// NOT assumed uniform: this may be a device function called with lane data.
-static bool isUniformIndex(Value value, unsigned depth = 0) {
-  if (depth > 24)
-    return false;
-  APInt constant;
-  if (matchPattern(value, m_ConstantInt(&constant)))
-    return true;
-  if (auto arg = dyn_cast<BlockArgument>(value)) {
-    auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
-    if (!loop || arg.getArgNumber() != 0)
-      return false;
-    return isUniformIndex(loop.getLowerBound(), depth + 1) &&
-           isUniformIndex(loop.getUpperBound(), depth + 1) &&
-           isUniformIndex(loop.getStep(), depth + 1);
-  }
-  Operation *def = value.getDefiningOp();
-  if (!def)
-    return false;
-  StringRef name = def->getName().getStringRef();
-  if (name == "tt.get_program_id" || name == "tt.get_num_programs")
-    return true;
-  if (def->getName().getDialectNamespace() != "arith" ||
-      def->getNumRegions() != 0 || def->getNumOperands() == 0)
-    return false;
-  return llvm::all_of(def->getOperands(), [&](Value operand) {
-    return isUniformIndex(operand, depth + 1);
-  });
-}
-
-// Avoid issuing warp collectives from a lane-dependent branch. This first
-// version rejects unfamiliar region constructs instead of assuming uniformity.
-static bool hasUniformControlFlow(Operation *op) {
-  for (Operation *parent = op->getParentOp(); parent;
-       parent = parent->getParentOp()) {
-    StringRef parentName = parent->getName().getStringRef();
-    if (auto loop = dyn_cast<scf::ForOp>(parent)) {
-      if (!isUniformIndex(loop.getLowerBound()) ||
-          !isUniformIndex(loop.getUpperBound()) ||
-          !isUniformIndex(loop.getStep()))
-        return false;
-    } else if (auto branch = dyn_cast<scf::IfOp>(parent)) {
-      if (!isUniformIndex(branch.getCondition()))
-        return false;
-    } else if (isa<scf::WhileOp>(parent)) {
-      // scf.while is allowed if it's inside ttg.warp_specialize, since the
-      // entire warp is assigned to the same partition and executes uniformly.
-      bool insideWarpSpecialize = false;
-      for (Operation *ancestor = parent->getParentOp(); ancestor;
-           ancestor = ancestor->getParentOp()) {
-        StringRef ancestorName = ancestor->getName().getStringRef();
-        if (ancestorName == "ttg.warp_specialize" ||
-            ancestorName == "ttg.warp_specialize.partitions") {
-          insideWarpSpecialize = true;
-          break;
-        }
-      }
-      if (!insideWarpSpecialize)
-        return false;
-      // Skip multi-block check for while loops inside warp_specialize.
-      continue;
-    } else {
-      StringRef name = parent->getName().getStringRef();
-      // Warp-specialization partitions are assigned whole warps. Any outer
-      // scalar control flow is still checked on subsequent iterations.
-      if (name == "tt.func" || name == "llvm.func" ||
-          name == "ttg.warp_specialize" ||
-          name == "ttg.warp_specialize.partitions" ||
-          name == "builtin.module") {
-        // These are known-safe container operations, skip multi-block check.
-        continue;
-      }
-      // Unknown operation: reject it and check for multi-block regions.
-      for (Region &region : parent->getRegions())
-        if (!region.empty() && !llvm::hasSingleElement(region))
-          return false;
-      return false;
-    }
-  }
-  return true;
-}
-
-struct StMatrixStorePlan {
-  LinearLayout storeLayout;
-  // One register selection for a static origin, or one per statically proven
-  // origin for a uniform dynamic index.
-  std::vector<std::vector<unsigned>> sourceRegs;
-  bool transpose;
-};
-
-// Only register-selected tiles are supported here.  The MMA encoding supplies
-// the tile layout; the inverse full layout proves that selecting a tile
-// changes register ownership without changing lane or warp ownership.
-static FailureOr<StMatrixStorePlan>
-buildStMatrixStorePlan(ExtractTileStoreOp op,
-                       const NVIDIA::TargetInfo &targetInfo) {
-  auto srcTy = dyn_cast<RankedTensorType>(op.getSrc().getType());
-  auto dstTy = dyn_cast<ttg::MemDescType>(op.getDst().getType());
-  if (!srcTy || !dstTy || srcTy.getRank() != 2 || dstTy.getRank() != 2 ||
-      !isa<ttg::NvidiaMmaEncodingAttr>(srcTy.getEncoding()) ||
-      !targetInfo.supportStMatrix() ||
-      !isa<ttg::SharedMemorySpaceAttr>(dstTy.getMemorySpace()) ||
-      !dstTy.getMutableMemory() ||
-      srcTy.getElementType() != dstTy.getElementType() ||
-      !isa<IntegerType, FloatType>(srcTy.getElementType()) ||
-      srcTy.getElementType().getIntOrFloatBitWidth() != 16 ||
-      isa<ttg::PaddedSharedEncodingAttr>(dstTy.getEncoding()) ||
-      !hasUniformControlFlow(op))
-    return failure();
-
-  auto shape = op.getTileShape();
-  if (shape.size() != 2 || !llvm::equal(shape, dstTy.getShape()))
-    return failure();
-  auto allocShape = dstTy.getAllocShape();
-  if (allocShape.size() < 2 || allocShape.size() > 3)
-    return failure();
-  std::optional<uint32_t> staticIndex;
-  APInt index;
-  if (matchPattern(op.getIndex(), m_ConstantInt(&index)))
-    staticIndex = uint32_t(index.zextOrTrunc(32).getZExtValue());
-  else if (!isUniformIndex(op.getIndex()))
-    return failure();
-
-  auto *ctx = op.getContext();
-  auto kReg = StringAttr::get(ctx, "register");
-  auto kLane = StringAttr::get(ctx, "lane");
-  auto kWarp = StringAttr::get(ctx, "warp");
-  auto kBlock = StringAttr::get(ctx, "block");
-  auto dimNames = standardOutDimNames(ctx, 2);
-  LinearLayout srcLayout = ttg::toLinearLayout(srcTy).transposeOuts(dimNames);
-  if (!srcLayout.hasInDim(kReg) || !srcLayout.hasInDim(kLane) ||
-      !srcLayout.hasInDim(kWarp) || !srcLayout.hasInDim(kBlock) ||
-      srcLayout.getInDimSize(kBlock) != 1 ||
-      srcLayout.getInDimSize(kLane) != 32 || !srcLayout.isInjective() ||
-      !srcLayout.isSurjective())
-    return failure();
-  for (auto dim : srcLayout.getInDimNames())
-    if (dim != kReg && dim != kLane && dim != kWarp && dim != kBlock)
-      return failure();
-  // Ask the MMA encoding for the ownership of one tile.  Reducing the shape
-  // may broadcast register, lane, or warp bases.  Only register broadcasts
-  // can be removed here: every lane and warp must still own a distinct value.
-  auto powerOfTwo = [](int64_t size) {
-    return size > 0 && llvm::isPowerOf2_64(uint64_t(size));
-  };
-  auto srcShape = srcTy.getShape();
-  for (unsigned d = 0; d < 2; ++d)
-    if (!powerOfTwo(srcShape[d]) || !powerOfTwo(shape[d]) ||
-        srcShape[d] > (int64_t{1} << 30) || shape[d] > srcShape[d])
-      return failure();
-  if (srcLayout.getInDimSizeLog2(kReg) > 12)
-    return failure();
-  uint64_t gridN = srcShape[1] / shape[1];
-  uint64_t numTiles = (srcShape[0] / shape[0]) * gridN;
-  if ((staticIndex && *staticIndex >= numTiles) ||
-      (!staticIndex && numTiles > 8))
-    return failure();
-
-  LinearLayout tileLayout =
-      ttg::toLinearLayout(shape, srcTy.getEncoding())
-          .transposeOuts(dimNames)
-          .removeZeroBasesAlongDim(kReg);
-  if (!tileLayout.isInvertible() ||
-      tileLayout.getInDimSize(kLane) != srcLayout.getInDimSize(kLane) ||
-      tileLayout.getInDimSize(kWarp) != srcLayout.getInDimSize(kWarp) ||
-      tileLayout.getInDimSize(kBlock) != 1)
-    return failure();
-
-  // The full MMA layout is bijective.  Map each local tile owner back to its
-  // physical source owner, then require lane/warp/block ownership to remain
-  // unchanged.  The quotient maps just the local register to a source register
-  // for a tile at the zero origin.
-  LinearLayout srcInverse = srcLayout.invert();
-  LinearLayout ownerMap = tileLayout.compose(srcInverse);
-  auto registerMap = ownerMap.quotient({kLane, kWarp, kBlock});
-  if (!registerMap || !registerMap->isInjective() ||
-      !registerMap->hasInDim(kReg) || !registerMap->hasOutDim(kReg))
-    return failure();
-  auto coord = [](ArrayRef<std::pair<StringAttr, int32_t>> values,
-                  StringAttr dim) -> int32_t {
-    auto it = llvm::find_if(values, [&](const auto &entry) {
-      return entry.first == dim;
-    });
-    assert(it != values.end());
-    return it->second;
-  };
-  SmallVector<unsigned> zeroOriginRegs;
-  for (unsigned reg = 0; reg < unsigned(tileLayout.getInDimSize(kReg)); ++reg) {
-    auto sourceReg = registerMap->apply({{kReg, int32_t(reg)}});
-    zeroOriginRegs.push_back(unsigned(coord(sourceReg, kReg)));
-  }
-
-  // Tile origins are multiples of the tile shape.  Their coordinate bits do
-  // not overlap the local tile bits, so the inverse linear layout turns the
-  // origin translation into an XOR on source register indices.
-  std::vector<std::vector<unsigned>> sourceRegs;
-  unsigned rows = staticIndex ? 1 : unsigned(numTiles);
-  for (unsigned row = 0; row < rows; ++row) {
-    uint64_t index = staticIndex ? *staticIndex : row;
-    int32_t originM = int32_t((index / gridN) * shape[0]);
-    int32_t originN = int32_t((index % gridN) * shape[1]);
-    auto owner = srcInverse.apply(
-        {{dimNames[0], originM}, {dimNames[1], originN}});
-    if (coord(owner, kLane) != 0 || coord(owner, kWarp) != 0 ||
-        coord(owner, kBlock) != 0)
-      return failure();
-    unsigned originReg = unsigned(coord(owner, kReg));
-    std::vector<unsigned> selected;
-    selected.reserve(zeroOriginRegs.size());
-    for (unsigned reg : zeroOriginRegs)
-      selected.push_back(reg ^ originReg);
-    sourceRegs.push_back(std::move(selected));
-  }
-
-  // MemDesc's linear layout maps (offset, block) to logical coordinates.
-  // Invert that fixed layout; quotient removes only the trivial CTA block.
-  LinearLayout memLayout = ttg::toLinearLayout(dstTy);
-  auto cvt = tileLayout.invertAndCompose(memLayout);
-  auto localCvt = cvt.quotient({kBlock});
-  if (!localCvt)
-    return failure();
-  uint64_t maskSpan = SharedMemoryObject::getMaskSpanOffsets(dstTy);
-  for (bool transpose : {false, true}) {
-    if (succeeded(LLVM::NVIDIA::matchStMatrixStoreLayout(
-            *localCvt, transpose, /*bitwidth=*/16, maskSpan, targetInfo)))
-      return StMatrixStorePlan{*localCvt, sourceRegs, transpose};
-  }
-  return failure();
-}
+using mlir::triton::tle::detail::StMatrixStorePlan;
 
 static LogicalResult lowerExtractTileStoreWithStMatrix(
     ExtractTileStoreOp op, ExtractTileStoreOp::Adaptor adaptor,
@@ -596,7 +364,8 @@ struct ExtractTileStoreMatrixConversion
   LogicalResult
   matchAndRewrite(ExtractTileStoreOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto plan = buildStMatrixStorePlan(op, targetInfo);
+    auto plan = mlir::triton::tle::detail::buildStMatrixStorePlan(
+        op, targetInfo.supportStMatrix());
     if (failed(plan))
       return failure();
     return lowerExtractTileStoreWithStMatrix(

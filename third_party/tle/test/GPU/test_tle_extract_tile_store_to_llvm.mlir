@@ -28,15 +28,14 @@
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: llvm.func @extract_tile_store_to_llvm
-  // CHECK: llvm.cond_br
-  // CHECK: llvm.getelementptr
-  // CHECK: llvm.store
+  // CHECK-NOT: llvm.store
+  // CHECK: nvvm.stmatrix
   // CHECK-NOT: tle.extract_tile_store
   // CHECK-NOT: nvvm.barrier0
   tt.func @extract_tile_store_to_llvm(
       %mma_value: tensor<64x256xf16, #mma>,
-      %dst: !ttg.memdesc<64x32xf16, #shared, #smem, mutable>,
-      %index: i32) {
+      %dst: !ttg.memdesc<64x32xf16, #shared, #smem, mutable>) {
+    %index = arith.constant 0 : i32
     %blocked_value = ttg.convert_layout %mma_value : tensor<64x256xf16, #mma> -> tensor<64x256xf16, #blocked>
     %tile = tle.extract_tile %blocked_value[%index] {tile_shape = array<i64: 64, 32>} : tensor<64x256xf16, #blocked>, i32 -> tensor<64x32xf16, #blocked>
     ttg.local_store %tile, %dst : tensor<64x32xf16, #blocked> -> !ttg.memdesc<64x32xf16, #shared, #smem, mutable>

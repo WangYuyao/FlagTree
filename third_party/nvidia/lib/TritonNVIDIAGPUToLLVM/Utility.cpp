@@ -139,64 +139,6 @@ Value createElectPredicateWarp0(Location loc, RewriterBase &rewriter) {
   return b.and_(warp0, createElectPredicate(loc, rewriter));
 }
 
-LogicalResult
-matchStMatrixStoreLayout(LinearLayout cvt, bool transpose, int bitwidth,
-                         uint64_t maskSpanAffineOffset,
-                         const ::triton::NVIDIA::TargetInfo &targetInfo) {
-  if (bitwidth < 8 || bitwidth > 32 || !llvm::isPowerOf2_32(bitwidth))
-    return failure();
-
-  auto candidates = triton::gpu::getSrcDstTiles(targetInfo, bitwidth);
-  const auto &storeTiles = candidates.first;
-  unsigned candidateIdx = transpose ? 2 : 1;
-  if (storeTiles.size() <= candidateIdx)
-    return failure();
-  const auto &candidate = storeTiles[candidateIdx];
-
-  auto *ctx = cvt.getInDimNames().begin()->getContext();
-  auto S = [ctx](StringRef name) { return StringAttr::get(ctx, name); };
-  auto kReg = S("register"), kLane = S("lane"), kWarp = S("warp");
-  auto kOffset = S("offset");
-  if (cvt.hasInDim(S("block")) || !cvt.hasInDim(kReg) || !cvt.hasInDim(kLane) ||
-      !cvt.hasInDim(kWarp) || cvt.getInDimSize(kLane) != 32 ||
-      cvt.getNumOutDims() != 1 || !cvt.hasOutDim(kOffset))
-    return failure();
-
-  // Move exactly the candidate's contiguous lane bits to the front.  This is
-  // the generic form of the lane permutation used by the existing transpose
-  // lowering, and keeps the candidate definition in getSrcDstTiles
-  // authoritative.
-  SmallVector<size_t> laneOrder;
-  for (int32_t laneBit : candidate.laneContig) {
-    if (laneBit < 0 || laneBit >= cvt.getInDimSizeLog2(kLane) ||
-        llvm::is_contained(laneOrder, size_t(laneBit)))
-      return failure();
-    laneOrder.push_back(laneBit);
-  }
-  for (int i = 0; i < cvt.getInDimSizeLog2(kLane); ++i)
-    if (!llvm::is_contained(laneOrder, size_t(i)))
-      laneOrder.push_back(i);
-  cvt = ColumnAction(laneOrder, kLane, cvt.getInDimSizeLog2(kLane)).apply(cvt);
-
-  int totalBases = llvm::Log2_32(128 / bitwidth);
-  int registerBases = totalBases - candidate.laneContig.size();
-  int addressRegisterBases = 3 - candidate.laneAddr.size();
-  if (registerBases < 0 || addressRegisterBases < 0 ||
-      registerBases + addressRegisterBases > cvt.getInDimSizeLog2(kReg))
-    return failure();
-  LinearLayout tile =
-      LinearLayout::identity1D(1 << registerBases, kReg, kOffset) *
-      LinearLayout::identity1D(1 << candidate.laneContig.size(), kLane,
-                               kOffset);
-
-  auto permutation = regPermForDivide(cvt, tile, /*left=*/true);
-  if (!permutation || !divideLeft(permutation->apply(cvt), tile))
-    return failure();
-  if (maskSpanAffineOffset & (tile.getOutDimSize(kOffset) - 1))
-    return failure();
-  return success();
-}
-
 LogicalResult lowerLdStMatrix(
     Location loc, LinearLayout cvt, bool transpose,
     SmallVector<Value> &vals, // Input for stmatrix, output for ldmatrix

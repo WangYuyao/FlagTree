@@ -21,19 +21,20 @@
  * IN THE SOFTWARE.
  */
 
+#include "ExtractTileStoreStMatrix.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Utils/Utils.h"
-#include "mlir/IR/Matchers.h"
-#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "tle/dialect/include/IR/Dialect.h"
 #include "tle/dialect/include/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 
 namespace mlir::triton::tle {
@@ -54,7 +55,8 @@ namespace {
 ///
 /// and replace it with a destination-style operation that never materializes
 /// the intermediate blocked register tensor.
-static bool tryFuseExtractTileStore(ttg::LocalStoreOp store) {
+static bool tryFuseExtractTileStore(ttg::LocalStoreOp store,
+                                    bool supportsStMatrix) {
   Value storedValue = store.getSrc();
   ttg::ConvertLayoutOp resultConvert =
       storedValue.getDefiningOp<ttg::ConvertLayoutOp>();
@@ -81,8 +83,7 @@ static bool tryFuseExtractTileStore(ttg::LocalStoreOp store) {
 
   auto sourceTy = dyn_cast<RankedTensorType>(source.getType());
   auto dstTy = dyn_cast<ttg::MemDescType>(store.getDst().getType());
-  auto tileShape =
-      extract->getAttrOfType<DenseI64ArrayAttr>("tile_shape");
+  auto tileShape = extract->getAttrOfType<DenseI64ArrayAttr>("tile_shape");
   if (!sourceTy || !dstTy || !tileShape)
     return false;
   if (!isa<ttg::NvidiaMmaEncodingAttr>(sourceTy.getEncoding()))
@@ -93,6 +94,13 @@ static bool tryFuseExtractTileStore(ttg::LocalStoreOp store) {
   if (sourceTy.getElementType() != dstTy.getElementType() ||
       sourceTy.getRank() != dstTy.getRank() ||
       !llvm::equal(tileShape.asArrayRef(), dstTy.getShape()))
+    return false;
+
+  // Only fuse when the destination-style op is guaranteed to use stmatrix.
+  // Scalar cases retain the original convert/extract/local_store chain.
+  if (failed(detail::buildStMatrixStorePlan(sourceTy, dstTy, extract.getIndex(),
+                                            tileShape.asArrayRef(), store,
+                                            supportsStMatrix)))
     return false;
 
   OpBuilder builder(store);
@@ -184,12 +192,19 @@ class FuseExtractTileStorePass
     : public impl::TritonTleFuseExtractTileStoreBase<
           FuseExtractTileStorePass> {
   void runOnOperation() override {
+    auto target = getOperation()->getAttrOfType<StringAttr>("ttg.target");
+    StringRef targetValue = target ? target.getValue() : StringRef();
+    int capability = 0;
+    bool supportsStMatrix = targetValue.consume_front("cuda:") &&
+                            !targetValue.getAsInteger(10, capability) &&
+                            capability >= 90;
+
     SmallVector<ttg::LocalStoreOp> stores;
     getOperation().walk(
         [&](ttg::LocalStoreOp store) { stores.push_back(store); });
     for (ttg::LocalStoreOp store : stores)
       if (store)
-        (void)tryFuseExtractTileStore(store);
+        (void)tryFuseExtractTileStore(store, supportsStMatrix);
 
     if (failed(unrollExtractTileStoreLoops(getOperation())))
       signalPassFailure();
