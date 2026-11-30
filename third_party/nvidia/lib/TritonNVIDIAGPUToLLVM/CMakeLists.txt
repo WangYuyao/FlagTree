@@ -1,9 +1,6 @@
-# Kept in the TLE transforms directory for discoverability, but depends on
-# NVIDIA-only lowering helpers and must not be built into TritonTLETransforms.
-set(_TLE_NVIDIA_SOURCES "")
+# TLE extract_tile_store lowering is included by TritonGPUToLLVM.cpp from
+# TleFuseExtractTileStoreutils.h; no separate translation unit is required.
 if(FLAGTREE_TLE)
-    list(APPEND _TLE_NVIDIA_SOURCES
-        "${CMAKE_CURRENT_SOURCE_DIR}/../../../tle/dialect/lib/Transforms/ExtractTileStoreNvidiaToLLVM.cpp")
     set(_TLE_LIBS
         TritonTLEAnalysis
         TleToLLVM # flagtree tle raw
@@ -20,7 +17,6 @@ add_triton_library(TritonNVIDIAGPUToLLVM
     ConvertLayoutOpToLLVM.cpp
     ConvertWarpSpecializeToLLVM.cpp
     MemoryOpToLLVM.cpp
-    ${_TLE_NVIDIA_SOURCES}
     DotOpToLLVM/MMAv2.cpp
     DotOpToLLVM/MMAv5.cpp
     DotOpToLLVM/WGMMA.cpp

@@ -21,7 +21,7 @@
  * IN THE SOFTWARE.
  */
 
-#include "ExtractTileStoreStMatrix.h"
+#include "TleFuseExtractTileStoreutils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Utils/Utils.h"

@@ -48,6 +48,12 @@
 
 #include "tle/dialect/include/Transforms/PatternTleToLLVM.h"
 
+#ifdef __TLE__
+#define TRITON_TLE_INCLUDE_NVIDIA_LOWERING
+#include "../../../tle/dialect/lib/Transforms/TleFuseExtractTileStoreutils.h"
+#undef TRITON_TLE_INCLUDE_NVIDIA_LOWERING
+#endif
+
 namespace mlir {
 namespace triton {
 #define GEN_PASS_DEF_CONVERTTRITONGPUTOLLVM
